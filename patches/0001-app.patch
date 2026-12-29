@@ -1,0 +1,415 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index b29bff3..7e90a6c 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -25,11 +25,7 @@ fun cmakeVersionOf(binary: String): String? = try {
+ val cmakeVersionFromDir: String? =
+     if (cmakeDir != null) cmakeVersionOf("$cmakeDir/bin/cmake") else cmakeVersionOf("cmake")
+ 
+-val isReleaseTask = gradle.startParameter.taskNames.any {
+-    it.contains("Release", ignoreCase = true) &&
+-        !it.contains("Test", ignoreCase = true) &&
+-        !it.contains("verifyReleaseEngines", ignoreCase = true)
+-}
++val isReleaseTask = false // 우리 앱: 엔진은 공식 앱에서 꺼낸 .so 를 그대로 담는다
+ val hasNativeReady = rootProject.file("external/rexglue-sdk/CMakeLists.txt").isFile &&
+     (rootProject.file("generated/ds1/sources.cmake").isFile || rootProject.file("generated/ds2/sources.cmake").isFile)
+ val uiOnly = when (project.findProperty("ds.uiOnly") as String?) {
+@@ -96,16 +92,17 @@ android {
+     ndkVersion = "28.2.13676358"
+ 
+     defaultConfig {
+-        applicationId = "com.dfdx047.bonfire"
++        applicationId = "com.odinlite.darksouls"
+         minSdk = 30
+         targetSdk = 35
+-        versionCode = 16
+-        versionName = "0.6.2"
++        versionCode = 6
++        versionName = "1.5"
+ 
+-        buildConfigField("boolean", "NATIVE_READY", (!uiOnly).toString())
+-        buildConfigField("boolean", "HAS_DS1", buildDs1.toString())
++        buildConfigField("boolean", "NATIVE_READY", "true")
++        buildConfigField("boolean", "AUTOPILOT", "true")
++        buildConfigField("boolean", "HAS_DS1", "true")
+         buildConfigField("boolean", "HAS_DS2", buildDs2.toString())
+-        buildConfigField("boolean", "HAS_DS1_PC", buildDs1Pc.toString())
++        buildConfigField("boolean", "HAS_DS1_PC", "true")
+         buildConfigField("boolean", "HAS_DS3", buildDs3.toString())
+         // Versao Vulkan minima (formato VK_MAKE_API_VERSION) que o DXVK empacotado exige.
+         buildConfigField("int", "DS1_PC_MIN_VULKAN", if (dxvkVariant == "2") "0x403000" else "0x401000")
+@@ -346,68 +343,3 @@ if (buildDs3) {
+     }
+ }
+ 
+-// ---- Trava obrigatoria pos-assembleRelease: verifica todos os motores no APK Release ----
+-val verifyReleaseEngines = tasks.register("verifyReleaseEngines") {
+-    group = "verification"
+-    description = "Audita o APK Release garantindo que todos os motores (DS1, DS2, DS1 PC + DXVK, DS3 + Mali) estao empacotados."
+-    val apkProvider = layout.buildDirectory.file("outputs/apk/release/app-release.apk")
+-    doLast {
+-        val apk = apkProvider.get().asFile
+-        if (!apk.isFile) {
+-            throw GradleException("verifyReleaseEngines: APK Release nao encontrado em ${apk.absolutePath}")
+-        }
+-        val requiredLibs = listOf(
+-            // DS1 + DS2 Xbox 360 (ReXGlue + SDL3)
+-            "lib/arm64-v8a/libgame_ds1.so",
+-            "lib/arm64-v8a/libgame_ds2.so",
+-            "lib/arm64-v8a/librexruntime.so",
+-            "lib/arm64-v8a/librexgpu-xenos.so",
+-            "lib/arm64-v8a/libSDL3.so",
+-            "lib/arm64-v8a/libsouls_meta.so",
+-            "lib/arm64-v8a/libc++_shared.so",
+-            // DS1 PC (DFDRecomp + DXVK 1.9.2b e 2.7.1)
+-            "lib/arm64-v8a/libds1pc.so",
+-            "lib/arm64-v8a/libdxvk_android.so",
+-            "lib/arm64-v8a/libdxvk2_android.so",
+-            // DS3 (PS4 runtime completo + AOT embutido + extrator PKG + libc++ NDK r29 + camada Mali)
+-            "lib/arm64-v8a/libbbaot.so",
+-            "lib/arm64-v8a/libpkgtool.so",
+-            "lib/arm64-v8a/libbbprobe.so",
+-            "lib/arm64-v8a/libbbprepare.so",
+-            "lib/arm64-v8a/libbbgpu.so",
+-            "lib/arm64-v8a/libbbcpu.so",
+-            "lib/arm64-v8a/libbbpresent.so",
+-            "lib/arm64-v8a/libc++_bbrt.so",
+-            "lib/arm64-v8a/libVkLayer_bonfire_mali.so",
+-        )
+-        val requiredAssets = listOf(
+-            "assets/ds3/libbbaot.json",
+-            "assets/ds3/run-bionic.sh",
+-            "assets/ds3/bbport.default.ini",
+-            "assets/ds3/drivers/Turnip_Gen8_V39_Patched.zip",
+-            "assets/ds3/drivers/Turnip_v27.0.0-R3.zip",
+-        )
+-        val missing = mutableListOf<String>()
+-        ZipFile(apk).use { zip ->
+-            for (entryName in requiredLibs + requiredAssets) {
+-                val entry = zip.getEntry(entryName)
+-                if (entry == null || entry.size <= 0L) {
+-                    missing += entryName
+-                }
+-            }
+-        }
+-        if (missing.isNotEmpty()) {
+-            throw GradleException(
+-                "verifyReleaseEngines FALHOU! APK Release incompleto (${apk.name}). Entradas ausentes ou vazias:\n" +
+-                    missing.joinToString("\n") { "  - $it" }
+-            )
+-        }
+-        logger.lifecycle(
+-            "verifyReleaseEngines OK: ${requiredLibs.size} libs arm64-v8a + ${requiredAssets.size} assets DS3 confirmados em ${apk.name} (${apk.length() / (1024 * 1024)} MB)."
+-        )
+-    }
+-}
+-
+-tasks.matching { it.name == "assembleRelease" }.configureEach {
+-    finalizedBy(verifyReleaseEngines)
+-}
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index faa613d..b179d44 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -24,7 +24,7 @@
+     </queries>
+     <application
+         android:name=".BonfireApp"
+-        android:label="@string/app_name"
++        android:label="다크 소울 (오딘)"
+         android:icon="@mipmap/ic_launcher"
+         android:roundIcon="@mipmap/ic_launcher_round"
+         android:allowBackup="false"
+diff --git a/app/src/main/java/com/dfdx047/bonfire/data/GameConfig.kt b/app/src/main/java/com/dfdx047/bonfire/data/GameConfig.kt
+index 7fa6c63..3596331 100644
+--- a/app/src/main/java/com/dfdx047/bonfire/data/GameConfig.kt
++++ b/app/src/main/java/com/dfdx047/bonfire/data/GameConfig.kt
+@@ -124,8 +124,8 @@ data class GameConfig(
+     val intoTexture: Boolean = false,
+     val postLite: Boolean = false,
+     // Configuracoes graficas especificas da versao PC (sincronizadas bidirecionalmente com DarkSouls.ini)
+-    val pcWidth: Int = 1280,
+-    val pcHeight: Int = 720,
++    val pcWidth: Int = 1024,
++    val pcHeight: Int = 576,
+     val pcUnlockFps: Boolean = true,
+     val pcFpsCap: Int = 60,
+     val pcAntialiasing: Boolean = false,
+@@ -324,7 +324,7 @@ data class GameConfig(
+             "vulkan_samples_as_pixels_simple_ps" to opt,
+             "msaa_4x_as_2x" to opt,
+             "native_2x_msaa" to true,
+-            "souls_host_2x_as_1x" to (opt && lowAdreno),
++            "souls_host_2x_as_1x" to (opt && (lowAdreno || (isMali && game == SoulsGame.DS1))),
+             "dbz3_clear_to_1x" to (opt && clearTo1x),
+             "dbz3_render_into_texture" to (opt && (intoTexture || mobileLowOrMali)),
+             "dbz3_resolve_dedupe" to (opt && (postLite || mobileLowOrMali)),
+@@ -377,7 +377,7 @@ data class GameConfig(
+         fun defaultPtbrPack(game: SoulsGame): Boolean {
+             if (game != SoulsGame.DS1 && game != SoulsGame.DS1_PC) return false
+             val lang = AppCompatDelegate.getApplicationLocales()[0]?.language ?: Locale.getDefault().language
+-            return lang == "pt"
++            return lang == "pt" || lang == "ko"
+         }
+ 
+         fun load(game: SoulsGame): GameConfig {
+@@ -430,8 +430,8 @@ data class GameConfig(
+                 clearTo1x = b("dbz3_clear_to_1x", true),
+                 intoTexture = b("dbz3_render_into_texture", false),
+                 postLite = b("dbz3_resolve_dedupe", false),
+-                pcWidth = i("pc_width", 1280).coerceIn(320, 3840),
+-                pcHeight = i("pc_height", 720).coerceIn(240, 2160),
++                pcWidth = i("pc_width", 1024).coerceIn(320, 3840),
++                pcHeight = i("pc_height", 576).coerceIn(240, 2160),
+                 pcUnlockFps = b("pc_unlock_fps", true),
+                 pcFpsCap = i("pc_fps_cap", 60).coerceIn(30, 120),
+                 pcAntialiasing = b("pc_antialiasing", false),
+diff --git a/app/src/main/java/com/dfdx047/bonfire/data/LauncherPrefs.kt b/app/src/main/java/com/dfdx047/bonfire/data/LauncherPrefs.kt
+index 89c77ba..c38590f 100644
+--- a/app/src/main/java/com/dfdx047/bonfire/data/LauncherPrefs.kt
++++ b/app/src/main/java/com/dfdx047/bonfire/data/LauncherPrefs.kt
+@@ -5,7 +5,7 @@ import android.content.SharedPreferences
+ 
+ enum class ThemeMode(val key: String) { BONFIRE("bonfire"), MATERIAL_YOU("material_you") }
+ enum class DarkMode(val key: String) { SYSTEM("system"), LIGHT("light"), DARK("dark") }
+-enum class AppLanguage(val tag: String) { SYSTEM(""), PORTUGUESE("pt-BR"), ENGLISH("en"), SPANISH("es") }
++enum class AppLanguage(val tag: String) { SYSTEM(""), PORTUGUESE("pt-BR"), ENGLISH("en"), SPANISH("es"), KOREAN("ko") }
+ enum class GameOrientation(val key: String) { LANDSCAPE("landscape"), PORTRAIT("portrait"), AUTO("auto") }
+ 
+ enum class ControlStyle(val key: String) {
+@@ -28,7 +28,8 @@ class LauncherPrefs(context: Context) {
+         get() = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_MULTI_PROCESS)
+ 
+     var selectedGame: SoulsGame
+-        get() = SoulsGame.byId(prefs.getString(KEY_SELECTED_GAME, null))
++        get() = SoulsGame.byId(prefs.getString(KEY_SELECTED_GAME, null) ?: SoulsGame.DS1_PC.id)
++            .let { if (it == SoulsGame.DS1 && !AppPaths.xexFile(SoulsGame.DS1).isFile) SoulsGame.DS1_PC else it }
+         set(v) = prefs.edit().putString(KEY_SELECTED_GAME, v.id).apply()
+ 
+     var themeMode: ThemeMode
+diff --git a/app/src/main/java/com/dfdx047/bonfire/game/AutoPilot.kt b/app/src/main/java/com/dfdx047/bonfire/game/AutoPilot.kt
+index 917f07d..88e3a0f 100644
+--- a/app/src/main/java/com/dfdx047/bonfire/game/AutoPilot.kt
++++ b/app/src/main/java/com/dfdx047/bonfire/game/AutoPilot.kt
+@@ -136,7 +136,7 @@ class AutoPilot(
+     }
+ 
+     fun register() {
+-        ContextCompat.registerReceiver(activity, receiver, IntentFilter(ACTION), ContextCompat.RECEIVER_EXPORTED)
++        ContextCompat.registerReceiver(activity, receiver, IntentFilter(ACTION), "android.permission.DUMP", null, ContextCompat.RECEIVER_EXPORTED)
+     }
+ 
+     fun unregister() {
+diff --git a/app/src/main/java/com/dfdx047/bonfire/game/GameActivity.java b/app/src/main/java/com/dfdx047/bonfire/game/GameActivity.java
+index ba708cc..7abe846 100644
+--- a/app/src/main/java/com/dfdx047/bonfire/game/GameActivity.java
++++ b/app/src/main/java/com/dfdx047/bonfire/game/GameActivity.java
+@@ -125,7 +125,7 @@ public class GameActivity extends SDLActivity {
+             mOverlay = new GameOverlay(this, mGame);
+             mOverlay.attachTo(mLayout);
+         }
+-        if (com.dfdx047.bonfire.BuildConfig.DEBUG) {
++        if (com.dfdx047.bonfire.BuildConfig.AUTOPILOT) {
+             mAutoPilot = new AutoPilot(this, mOverlay);
+             mAutoPilot.register();
+         }
+diff --git a/app/src/main/java/com/dfdx047/bonfire/game/GameOverlay.kt b/app/src/main/java/com/dfdx047/bonfire/game/GameOverlay.kt
+index 1329596..b67ae5b 100644
+--- a/app/src/main/java/com/dfdx047/bonfire/game/GameOverlay.kt
++++ b/app/src/main/java/com/dfdx047/bonfire/game/GameOverlay.kt
+@@ -435,8 +435,6 @@ class GameOverlay(
+             }
+             main.post {
+                 if (catalog != null) overlayState?.achievementsCatalog = catalog
+-                toastQueue.addLast(enriched)
+-                pumpToastQueue()
+             }
+             // Guia 04 (regra 4): grava conquistas.json atualizado e sincroniza imediatamente com o Station-Z.
+             com.dfdx047.bonfire.data.StationZCloudBridge.exportAndSyncAsync(activity.applicationContext)
+diff --git a/app/src/main/java/com/dfdx047/bonfire/game/PcGameActivity.kt b/app/src/main/java/com/dfdx047/bonfire/game/PcGameActivity.kt
+index ea27478..8a4fdb2 100644
+--- a/app/src/main/java/com/dfdx047/bonfire/game/PcGameActivity.kt
++++ b/app/src/main/java/com/dfdx047/bonfire/game/PcGameActivity.kt
+@@ -68,9 +68,39 @@ class PcGameActivity : Activity(), SurfaceHolder.Callback {
+ 
+     private fun pushPadState() {
+         if (!nativeReady) return
+-        runCatching { nativeUpdateGamepad(padButtons, padLt, padRt, padLx, padLy, padRx, padRy) }
++        val run = runMode && stickTilted() && inWorld()
++        val b = when {
++            forceB == 1 -> padButtons or 0x2000
++            forceB == 0 -> padButtons and 0x2000.inv()
++            run -> padButtons or 0x2000
++            else -> padButtons
++        }
++        if (b and 0x2000 == 0) { if (forceB != 0) dashSince = 0L } else if (dashSince == 0L) dashSince = android.os.SystemClock.uptimeMillis()
++        runCatching { nativeUpdateGamepad(b, padLt, padRt, padLx, padLy, padRx, padRy) }
+     }
+ 
++    // odin: run mode holds B for the player; a jump is B released and pressed again during a dash
++    private var runMode = false
++    private var forceB = -1
++    private var dashSince = 0L
++    private fun stickTilted() = padLx.toLong() * padLx + padLy.toLong() * padLy > 14000L * 14000L
++    private fun inWorld() = runCatching { nativePlayControlState() == 1 }.getOrDefault(false)
++    private fun step(delay: Long, b: Int) = mainHandler.postDelayed({ forceB = b; pushPadState() }, delay)
++    private fun jump() {
++        if (forceB != -1 || !stickTilted() || !inWorld()) return
++        val dashing = dashSince != 0L && android.os.SystemClock.uptimeMillis() - dashSince > 400
++        val t = if (dashing) 0L else 450L
++        forceB = 1; pushPadState()
++        step(t, 0); step(t + 80, 1); step(t + 220, -1)
++    }
++    private fun toggleRun() {
++        runMode = !runMode
++        pushPadState()
++        android.widget.Toast.makeText(this, if (runMode) "달리기" else "걷기", android.widget.Toast.LENGTH_SHORT).show()
++    }
++
++    private external fun odinSoundPause(on: Boolean) // libodinfast.so
++
+     private fun keycodeToXInputBit(keyCode: Int): Int = when (keyCode) {
+         KeyEvent.KEYCODE_DPAD_UP -> 0x0001
+         KeyEvent.KEYCODE_DPAD_DOWN -> 0x0002
+@@ -100,6 +130,11 @@ class PcGameActivity : Activity(), SurfaceHolder.Callback {
+             pushPadState()
+             return true
+         }
++        if (game == SoulsGame.DS1_PC) when (keyCode) {
++            KeyEvent.KEYCODE_BUTTON_C, KeyEvent.KEYCODE_BUTTON_THUMBL -> { if (down) toggleRun(); return true }
++            KeyEvent.KEYCODE_BUTTON_Z -> { if (down) jump(); return true }
++            KeyEvent.KEYCODE_BUTTON_B -> if (down && runMode && stickTilted() && inWorld()) { jump(); return true }
++        }
+         val bit = keycodeToXInputBit(keyCode)
+         if (bit == 0) return false
+         padButtons = if (down) (padButtons or bit) else (padButtons and bit.inv())
+@@ -158,6 +193,21 @@ class PcGameActivity : Activity(), SurfaceHolder.Callback {
+         val customPackInstalled = com.dfdx047.bonfire.data.GameFiles.inspectPtbrPack(game).installed
+         val effectivePtbrDir = if (customPackInstalled) AppPaths.ptbrPackDir(game) else (builtinPtbrDir ?: AppPaths.ptbrPackDir(game))
+ 
++        // 그래픽 부품 설정. 첫 줄이 "# 직접"이면 손대지 않는다.
++        runCatching {
++            val conf = File(dxvkCacheDir, "dxvk.conf")
++            if (!conf.isFile || !conf.readText().startsWith("# 직접")) {
++                conf.writeText(
++                    "# 앱이 켤 때마다 다시 씁니다. 직접 고치려면 첫 줄을 '# 직접'으로 바꾸십시오.\n" +
++                        "d3d9.bcToAstc = True\n" +       // 그림을 GPU가 읽는 압축으로 (메모리)
++                        "d3d9.fixCube24 = True\n" +      // 24비트 반사 그림을 제대로 읽기 (파란 반짝이)
++                        "d3d9.floatEmulation = True\n" + // 0으로 나눈 값이 검게 되지 않게
++                        "d3d9.shadowSize = 1024\n" +     // 그림자 지도 2048 대신 1024
++                        "d3d9.halfPrecision = True\n" +  // 픽셀 계산을 반정밀도로 (GPU 시간)
++                        "d3d9.fastGame = 1\n",           // 다시 컴파일한 빠른 게임 함수 (libodinfast.so)
++                )
++            }
++        }
+         runCatching {
+             Os.setenv("REX_APP_DIR", AppPaths.appDir.absolutePath, true)
+             Os.setenv("REX_NATIVE_LIB_DIR", applicationInfo.nativeLibraryDir, true)
+@@ -453,6 +503,7 @@ class PcGameActivity : Activity(), SurfaceHolder.Callback {
+ 
+     override fun onResume() {
+         super.onResume()
++        if (nativeReady) runCatching { odinSoundPause(false) }
+         adpf?.onResume()
+         overlay?.onResume()
+         enterImmersive()
+@@ -462,6 +513,7 @@ class PcGameActivity : Activity(), SurfaceHolder.Callback {
+         adpf?.onPause()
+         overlay?.onPause()
+         resetPadState()
++        if (nativeReady) runCatching { odinSoundPause(true) }
+         super.onPause()
+     }
+ 
+@@ -596,6 +648,7 @@ class PcGameActivity : Activity(), SurfaceHolder.Callback {
+         val isPad = isPadEvent(event) || code == KeyEvent.KEYCODE_DPAD_CENTER
+         if (isPad && code != KeyEvent.KEYCODE_VOLUME_UP && code != KeyEvent.KEYCODE_VOLUME_DOWN) {
+             if (action == KeyEvent.ACTION_DOWN || action == KeyEvent.ACTION_UP) {
++                if (event.repeatCount > 0 && game == SoulsGame.DS1_PC && isPadEvent(event)) return true // held keys repeat; one press is one press
+                 if (setPadButton(code, down)) return true
+             }
+         }
+@@ -672,6 +725,12 @@ class PcGameActivity : Activity(), SurfaceHolder.Callback {
+             Thread({
+                 try {
+                     // O libds1pc escolhe e abre o DXVK (1.9.2b ou 2.7.1) no boot; ver ds1_d3d9.cpp.
++                    // 빠른 함수 묶음을 엔진보다 먼저 올린다. 올라오면서 fdsan 을 꺼 켤 때 가끔 나는 튕김을 막는다.
++                    try {
++                        System.loadLibrary("odinfast")
++                    } catch (e: Throwable) {
++                        Log.w(TAG, "libodinfast.so 를 올리지 못해 그냥 켭니다", e)
++                    }
+                     System.loadLibrary("ds1pc")
+                     libLoaded = true
+                     nativeReady = true
+diff --git a/app/src/main/java/com/dfdx047/bonfire/ui/LauncherViewModel.kt b/app/src/main/java/com/dfdx047/bonfire/ui/LauncherViewModel.kt
+index 2cd14b1..0e1e075 100644
+--- a/app/src/main/java/com/dfdx047/bonfire/ui/LauncherViewModel.kt
++++ b/app/src/main/java/com/dfdx047/bonfire/ui/LauncherViewModel.kt
+@@ -820,6 +820,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
+             "pt" -> AppLanguage.PORTUGUESE
+             "en" -> AppLanguage.ENGLISH
+             "es" -> AppLanguage.SPANISH
++            "ko" -> AppLanguage.KOREAN
+             else -> AppLanguage.SYSTEM
+         }
+     }
+@@ -830,7 +831,7 @@ class LauncherViewModel(app: Application) : AndroidViewModel(app) {
+         simulatedCurrentVersionCode: Int? = null,
+     ) {
+         if (checkingUpdate || updateProgress != null) return
+-        if (!manual && simulatedCurrentVersion == null && autoUpdateChecked) return
++        if (!manual) return // 공식 앱 새 판을 권하는 창은 띄우지 않는다
+         autoUpdateChecked = true
+         checkingUpdate = true
+         viewModelScope.launch {
+diff --git a/app/src/main/java/com/dfdx047/bonfire/ui/screens/BonfireScreen.kt b/app/src/main/java/com/dfdx047/bonfire/ui/screens/BonfireScreen.kt
+index 0a99839..5925c66 100644
+--- a/app/src/main/java/com/dfdx047/bonfire/ui/screens/BonfireScreen.kt
++++ b/app/src/main/java/com/dfdx047/bonfire/ui/screens/BonfireScreen.kt
+@@ -279,7 +279,11 @@ fun BonfireScreen(
+     val onSettingsNow by rememberUpdatedState(onSettings)
+     val onExitNow by rememberUpdatedState(onExit)
+ 
+-    fun selectIndex(i: Int) = onSelectNow(COVERS[i].game)
++    fun selectIndex(i: Int) = onSelectNow(
++        // odin: the first cover stands for two versions of the game; without the Xbox files it means the PC one
++        if (COVERS[i].game == SoulsGame.DS1 && !com.dfdx047.bonfire.data.AppPaths.xexFile(SoulsGame.DS1).isFile) SoulsGame.DS1_PC
++        else COVERS[i].game,
++    )
+     fun move(delta: Int, wrap: Boolean) {
+         val c = curNow
+         val next = if (wrap) (c + delta + n) % n else (c + delta).coerceIn(0, n - 1)
+diff --git a/app/src/main/java/com/dfdx047/bonfire/ui/screens/MoreAndSystemScreens.kt b/app/src/main/java/com/dfdx047/bonfire/ui/screens/MoreAndSystemScreens.kt
+index 0ce7681..ad3c104 100644
+--- a/app/src/main/java/com/dfdx047/bonfire/ui/screens/MoreAndSystemScreens.kt
++++ b/app/src/main/java/com/dfdx047/bonfire/ui/screens/MoreAndSystemScreens.kt
+@@ -188,6 +188,7 @@ fun SystemScreen(vm: LauncherViewModel) {
+                     AppLanguage.PORTUGUESE to "PT",
+                     AppLanguage.ENGLISH to "EN",
+                     AppLanguage.SPANISH to "ES",
++                    AppLanguage.KOREAN to "한국어",
+                 ),
+                 selected = vm.appLanguage,
+                 onSelect = vm::setLanguage,
+diff --git a/app/src/main/res/xml/locales_config.xml b/app/src/main/res/xml/locales_config.xml
+index 65c7d63..6ac02e9 100644
+--- a/app/src/main/res/xml/locales_config.xml
++++ b/app/src/main/res/xml/locales_config.xml
+@@ -3,4 +3,5 @@
+     <locale android:name="pt-BR" />
+     <locale android:name="en" />
+     <locale android:name="es" />
++    <locale android:name="ko" />
+ </locale-config>
+diff --git a/gradle.properties b/gradle.properties
+index 175ef32..af2ca69 100644
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -1,4 +1,4 @@
+-org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8
++org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+ org.gradle.parallel=true
+ android.useAndroidX=true
+ android.nonTransitiveRClass=true

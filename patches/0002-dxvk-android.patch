@@ -1,0 +1,732 @@
+diff --git a/pc/ports/dxvk_android/CMakeLists.txt b/pc/ports/dxvk_android/CMakeLists.txt
+index 67e800b..15da7a5 100644
+--- a/pc/ports/dxvk_android/CMakeLists.txt
++++ b/pc/ports/dxvk_android/CMakeLists.txt
+@@ -49,7 +49,7 @@ target_include_directories(dxvk_android PRIVATE "${DXVK_SOURCE}" "${DXVK_SOURCE}
+   "${DXVK_SOURCE}/src/util"
+   "${DXVK_SOURCE}/include/native" "${DXVK_SOURCE}/include/native/windows"
+   "${DXVK_SOURCE}/include/native/directx" "${DXVK_SOURCE}/generated" "${CMAKE_CURRENT_SOURCE_DIR}/fx")
+-target_compile_options(dxvk_android PRIVATE -O3 -mcpu=cortex-a73 -fno-math-errno -fno-trapping-math -Wno-deprecated-declarations)
++target_compile_options(dxvk_android PRIVATE -O3 -mcpu=cortex-a78 -fno-math-errno -fno-trapping-math -Wno-deprecated-declarations)
+ find_library(DXVK_VULKAN_LIBRARY NAMES vulkan libvulkan.so.1 REQUIRED)
+ target_link_libraries(dxvk_android PRIVATE ${DXVK_VULKAN_LIBRARY})
+ if(ANDROID)
+diff --git a/pc/ports/dxvk_android/android_wsi.cpp b/pc/ports/dxvk_android/android_wsi.cpp
+index b59f493..e7a58d7 100644
+--- a/pc/ports/dxvk_android/android_wsi.cpp
++++ b/pc/ports/dxvk_android/android_wsi.cpp
+@@ -15,6 +15,8 @@ struct ANativeWindow {Display* display;Window window;uint32_t width,height;};
+ static bool headlessWsi(){return std::getenv("NFS_D3D9_HEADLESS")!=nullptr;}
+ #endif
+ #include <mutex>
++#include <condition_variable>
++#include <chrono>
+ #include <vector>
+ #include <atomic>
+ #include <algorithm>
+@@ -27,6 +29,7 @@ static bool headlessWsi(){return std::getenv("NFS_D3D9_HEADLESS")!=nullptr;}
+ 
+ namespace {
+ std::mutex windowMutex;
++std::condition_variable windowChanged; // odin: window set, render size set, or surface destroyed
+ ANativeWindow* currentWindow=nullptr;
+ #ifdef __ANDROID__
+ uintptr_t windowGeneration=0x1000;
+@@ -68,7 +71,7 @@ extern "C" void dxvkAndroidSetInstanceProcAddr(PFN_vkGetInstanceProcAddr entry){
+ extern "C" PFN_vkGetInstanceProcAddr dxvkAndroidGetInstanceProcAddr(){
+     auto entry=instanceProcAddr.load();return entry?entry:vkGetInstanceProcAddr;
+ }
+-extern "C" void dxvkAndroidSetRenderSize(uint32_t width,uint32_t height){std::lock_guard<std::mutex> guard(windowMutex);renderWidth=width;renderHeight=height;
++extern "C" void dxvkAndroidSetRenderSize(uint32_t width,uint32_t height){std::lock_guard<std::mutex> guard(windowMutex);renderWidth=width;renderHeight=height;windowChanged.notify_all();
+ #ifdef __ANDROID__
+     // Same as dxvkAndroidSetWindow when the window came first.
+     uint32_t bw,bh;bufferSizeFor(width,height,bw,bh);
+@@ -79,12 +82,19 @@ extern "C" void dxvkAndroidSetRenderSize(uint32_t width,uint32_t height){std::lo
+ extern "C" void dxvkAndroidSurfaceDestroyed(VkSurfaceKHR surface){
+     std::lock_guard<std::mutex> guard(windowMutex);
+     for(auto entry=surfaceWindows.begin();entry!=surfaceWindows.end();++entry)
+-        if(entry->first==surface){ANativeWindow_release(entry->second);surfaceWindows.erase(entry);return;}
++        if(entry->first==surface){ANativeWindow_release(entry->second);surfaceWindows.erase(entry);windowChanged.notify_all();return;}
+ }
+ #endif
+ extern "C" HWND dxvkAndroidGetWindowHandle(){std::lock_guard<std::mutex> guard(windowMutex);return currentHandle;}
++extern "C" bool dxvkAndroidHasWindow(){std::lock_guard<std::mutex> guard(windowMutex);return currentWindow!=nullptr;}
++// Present waits here while the app has no surface. The render size comes right after the window.
++extern "C" void dxvkAndroidAwaitWindow(){
++    std::unique_lock<std::mutex> guard(windowMutex);
++    windowChanged.wait(guard,[]{return currentWindow!=nullptr;});
++    windowChanged.wait_for(guard,std::chrono::milliseconds(300),[]{return renderWidth!=0;});
++}
+ extern "C" void dxvkAndroidSetWindow(ANativeWindow* window){
+-    std::lock_guard<std::mutex> guard(windowMutex);
++    std::unique_lock<std::mutex> guard(windowMutex);
+     if(window==currentWindow)return;
+ #ifdef __ANDROID__
+     if(window){ANativeWindow_acquire(window);screenWidth=ANativeWindow_getWidth(window);screenHeight=ANativeWindow_getHeight(window);}
+@@ -99,6 +109,9 @@ extern "C" void dxvkAndroidSetWindow(ANativeWindow* window){
+     uint32_t bw,bh;bufferSizeFor(renderWidth,renderHeight,bw,bh);
+     if(window&&bw&&ANativeWindow_setBuffersGeometry(window,bw,bh,0)==0){bufferWidth=bw;bufferHeight=bh;}
+     currentHandle=window?reinterpret_cast<HWND>(++windowGeneration):nullptr;
++    windowChanged.notify_all();
++    // surfaceDestroyed: Android frees the surface when this returns, so let Present finish with it first
++    if(!window)windowChanged.wait_for(guard,std::chrono::milliseconds(1500),[]{return surfaceWindows.empty();});
+ #else
+     currentHandle=window;
+ #endif
+diff --git a/pc/ports/dxvk_android/prepare.py b/pc/ports/dxvk_android/prepare.py
+index aafe8ad..5b91877 100644
+--- a/pc/ports/dxvk_android/prepare.py
++++ b/pc/ports/dxvk_android/prepare.py
+@@ -539,3 +539,652 @@ replace("src/dxvk/dxvk_context.cpp", '''  void DxvkContext::beginRecording(const
+     m_cmd = cmdList;''')
+ 
+ (args.output / "ANDROID_PREPARE_SHA256").write_text(hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest() + "\n", encoding="ascii")
++
++# --- odin-lite: BC1/2/3 textures become ASTC 4x4 on GPUs without BC (d3d9.bcToAstc). The CPU side keeps the
++# BC layout (mapping.FormatColor), the image is ASTC (ConversionFormatInfo.FormatColor); blocks convert at upload.
++shutil.copy2(pathlib.Path(__file__).parent / "bc_astc.h", args.output / "src/d3d9/bc_astc.h")
++def once(path, old, new):
++    file = args.output / path
++    text = file.read_text()
++    if text.count(old) != 1:
++        raise SystemExit("Patch mismatch (%d): %s: %s" % (text.count(old), path, old[:60]))
++    file.write_text(text.replace(old, new))
++D = "src/d3d9/"
++once(D+"d3d9_options.h", "    bool evictManagedOnUnlock;", "    bool evictManagedOnUnlock;\n\n    /// BC1/2/3 textures become ASTC 4x4 when the GPU has no BC\n    bool bcToAstc;")
++once(D+"d3d9_options.cpp", '    this->dpiAware ', '    this->bcToAstc                      = config.getOption<bool>        ("d3d9.bcToAstc",                      false);\n    this->dpiAware ')
++once("src/dxvk/dxvk_format.cpp", "std::array<DxvkFormatInfo, 152> g_formatInfos", "std::array<DxvkFormatInfo, 154> g_formatInfos")
++once("src/dxvk/dxvk_format.cpp", "std::array<std::pair<VkFormat, VkFormat>, 4> g_formatGroups", "std::array<std::pair<VkFormat, VkFormat>, 5> g_formatGroups")
++once("src/dxvk/dxvk_format.cpp", "    { VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,   VK_FORMAT_G8_B8R8_2PLANE_420_UNORM  },\n", "    { VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,   VK_FORMAT_G8_B8R8_2PLANE_420_UNORM  },\n    { VK_FORMAT_ASTC_4x4_UNORM_BLOCK,       VK_FORMAT_ASTC_4x4_SRGB_BLOCK       },\n")
++file = args.output / "src/dxvk/dxvk_format.cpp"
++text = file.read_text()
++end = text.index("  }};", text.index("g_formatInfos = {{"))
++head = text[:end].rstrip()
++if not head.endswith(","): head += ","
++file.write_text(head + """
++
++    // VK_FORMAT_ASTC_4x4_UNORM_BLOCK
++    { 16, VK_IMAGE_ASPECT_COLOR_BIT,
++      DxvkFormatFlag::BlockCompressed,
++      VkExtent3D { 4, 4, 1 } },
++
++    // VK_FORMAT_ASTC_4x4_SRGB_BLOCK
++    { 16, VK_IMAGE_ASPECT_COLOR_BIT,
++      DxvkFormatFlags(
++        DxvkFormatFlag::BlockCompressed,
++        DxvkFormatFlag::ColorSpaceSrgb),
++      VkExtent3D { 4, 4, 1 } },
++""" + text[end:])
++once(D+"d3d9_format.h", "    D3D9ConversionFormat_YV12,\n", "    D3D9ConversionFormat_YV12,\n    D3D9ConversionFormat_BcAstc,\n")
++once(D+"d3d9_format.h", "    bool m_a4r4g4b4Support;\n", "    bool m_bcAstc;\n    bool m_a4r4g4b4Support;\n")
++once(D+"d3d9_format.cpp", "    m_dfSupport = options.supportDFFormats;\n", """    m_dfSupport = options.supportDFFormats;
++    m_bcAstc = options.bcToAstc
++      && !CheckImageFormatSupport(adapter, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
++      &&  CheckImageFormatSupport(adapter, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
++    if (m_bcAstc)
++      Logger::warn("D3D9: BC1/BC2/BC3 textures -> ASTC 4x4");
++""")
++once(D+"d3d9_format.cpp", "    D3D9_VK_FORMAT_MAPPING mapping = ConvertFormatUnfixed(Format);\n", """    D3D9_VK_FORMAT_MAPPING mapping = ConvertFormatUnfixed(Format);
++
++    if (m_bcAstc && mapping.FormatColor >= VK_FORMAT_BC1_RGBA_UNORM_BLOCK && mapping.FormatColor <= VK_FORMAT_BC3_SRGB_BLOCK)
++      mapping.ConversionFormatInfo = { D3D9ConversionFormat_BcAstc, 1u, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_ASTC_4x4_SRGB_BLOCK };
++""")
++once(D+"d3d9_adapter.cpp", "    return CheckDeviceVkFormat(mapping.FormatColor, Usage, RType);", """    return CheckDeviceVkFormat(mapping.ConversionFormatInfo.FormatType == D3D9ConversionFormat_BcAstc
++      ? mapping.ConversionFormatInfo.FormatColor : mapping.FormatColor, Usage, RType);""")
++file = args.output / (D+"d3d9_common_texture.cpp")
++text = file.read_text()
++old = "    if (m_mapping.ConversionFormatInfo.FormatType != D3D9ConversionFormat_None) {"
++if text.count(old) != 2: raise SystemExit("Patch mismatch: conversion checks")
++file.write_text(text.replace(old, "    if (m_mapping.ConversionFormatInfo.FormatType != D3D9ConversionFormat_None\n     && m_mapping.ConversionFormatInfo.FormatType != D3D9ConversionFormat_BcAstc) {"))
++once(D+"d3d9_common_texture.cpp", "      imageInfo.viewFormats     = m_mapping.Formats;\n", """      imageInfo.viewFormats     = m_mapping.Formats;
++      if (m_mapping.ConversionFormatInfo.FormatType == D3D9ConversionFormat_BcAstc)
++        imageInfo.viewFormats   = &m_mapping.ConversionFormatInfo.FormatColor;
++""")
++C = D+"d3d9_device.cpp"
++once(C, "    enabled.core.features.textureCompressionBC = supported.core.features.textureCompressionBC;", "    enabled.core.features.textureCompressionBC = supported.core.features.textureCompressionBC;\n    enabled.core.features.textureCompressionASTC_LDR = supported.core.features.textureCompressionASTC_LDR;")
++file = args.output / C
++text = file.read_text()
++i = text.index("namespace dxvk {\n")
++file.write_text(text[:i] + '#include "bc_astc.h"\n#include <atomic>\n\n' + text[i:])
++once(C, "  HRESULT STDMETHODCALLTYPE D3D9DeviceEx::UpdateSurface(", """  static bool IsBcAstc(D3D9CommonTexture* tex) {
++    return tex->GetFormatMapping().ConversionFormatInfo.FormatType == D3D9ConversionFormat_BcAstc;
++  }
++
++  // Converts BC blocks into a new staging slice of ASTC blocks.
++  static void ConvertBcRows(D3D9CommonTexture* tex, const void* src, VkDeviceSize pitch, void* dst, VkExtent3D blocks) {
++    const VkFormat bc = tex->GetFormatMapping().FormatColor;
++    const int type = bc <= VK_FORMAT_BC1_RGBA_SRGB_BLOCK ? 1 : bc <= VK_FORMAT_BC2_SRGB_BLOCK ? 2 : 3;
++    bcastc::rows(type, static_cast<const uint8_t*>(src), pitch, static_cast<uint8_t*>(dst), blocks.width, blocks.height);
++    static std::atomic<uint32_t> uploads = { 0u };
++    static std::atomic<uint64_t> total = { 0u };
++    const uint64_t sum = total += uint64_t(blocks.width) * blocks.height;
++    if ((++uploads & 2047u) == 0u)
++      Logger::warn(str::format("D3D9: BC -> ASTC uploads=", uploads.load(), " MB=", (sum * 16u) >> 20));
++  }
++
++
++  HRESULT STDMETHODCALLTYPE D3D9DeviceEx::UpdateSurface(""")
++once(C, """    VkDeviceSize dirtySize = copyBlockCount.width * copyBlockCount.height * formatInfo->elementSize;
++    D3D9BufferSlice slice = AllocTempBuffer<false>(dirtySize);""", """    VkDeviceSize dirtySize = copyBlockCount.width * copyBlockCount.height * (IsBcAstc(dstTextureInfo) ? 16u : formatInfo->elementSize);
++    D3D9BufferSlice slice = AllocTempBuffer<false>(dirtySize);""")
++once(C, """    void* srcData = reinterpret_cast<uint8_t*>(srcSlice.mapPtr) + copySrcOffset;
++    util::packImageData(""", """    void* srcData = reinterpret_cast<uint8_t*>(srcSlice.mapPtr) + copySrcOffset;
++    if (IsBcAstc(dstTextureInfo)) ConvertBcRows(dstTextureInfo, srcData, pitch, slice.mapPtr, copyBlockCount);
++    else util::packImageData(""")
++once(C, """        VkDeviceSize dirtySize = scaledBoxExtentBlockCount.width * scaledBoxExtentBlockCount.height * scaledBoxExtentBlockCount.depth * formatInfo->elementSize;
++        D3D9BufferSlice slice = AllocTempBuffer<false>(dirtySize);
++        VkOffset3D""", """        VkDeviceSize dirtySize = scaledBoxExtentBlockCount.width * scaledBoxExtentBlockCount.height * scaledBoxExtentBlockCount.depth * (IsBcAstc(dstTexInfo) ? 16u : formatInfo->elementSize);
++        D3D9BufferSlice slice = AllocTempBuffer<false>(dirtySize);
++        VkOffset3D""")
++once(C, """        void* srcData = reinterpret_cast<uint8_t*>(srcTexInfo->GetMappedSlice(srcTexInfo->CalcSubresource(a, m)).mapPtr) + copySrcOffset;
++        util::packImageData(""", """        void* srcData = reinterpret_cast<uint8_t*>(srcTexInfo->GetMappedSlice(srcTexInfo->CalcSubresource(a, m)).mapPtr) + copySrcOffset;
++        if (IsBcAstc(dstTexInfo)) ConvertBcRows(dstTexInfo, srcData, pitch, slice.mapPtr, scaledBoxExtentBlockCount);
++        else util::packImageData(""")
++once(C, "    auto formatInfo  = imageFormatInfo(image->info().format);\n    auto subresource = pResource->GetSubresourceFromIndex(\n      formatInfo->aspectMask, Subresource);\n\n    VkImageSubresourceLayers subresourceLayers", "    const bool bcAstc = IsBcAstc(pResource);\n    auto formatInfo  = imageFormatInfo(bcAstc ? pResource->GetFormatMapping().FormatColor : image->info().format);\n    auto subresource = pResource->GetSubresourceFromIndex(\n      formatInfo->aspectMask, Subresource);\n\n    VkImageSubresourceLayers subresourceLayers")
++once(C, "    if (likely(convertFormat.FormatType == D3D9ConversionFormat_None)) {", "    if (likely(convertFormat.FormatType == D3D9ConversionFormat_None || bcAstc)) {")
++once(C, "      if (pResource->DoesStagingBufferUploads(Subresource)) {\n        VkDeviceSize dirtySize", """      if (bcAstc) {
++        D3D9BufferSlice slice = AllocTempBuffer<false>(VkDeviceSize(scaledBoxExtentBlockCount.width) * scaledBoxExtentBlockCount.height * 16u);
++        copySrcSlice = slice.slice;
++        ConvertBcRows(pResource, reinterpret_cast<uint8_t*>(srcSlice.mapPtr) + copySrcOffset, pitch, slice.mapPtr, scaledBoxExtentBlockCount);
++      } else if (pResource->DoesStagingBufferUploads(Subresource)) {
++        VkDeviceSize dirtySize""")
++# An evicted BC texture cannot be read back from its ASTC image: hand out zeros and say so.
++once(C, "    bool wasWrittenByGPU = pResource->WasWrittenByGPU(Subresource) || renderable;\n", """    bool wasWrittenByGPU = pResource->WasWrittenByGPU(Subresource) || renderable;
++    if (wasWrittenByGPU && IsBcAstc(pResource)) {
++      static std::atomic<uint32_t> relocks = { 0u };
++      const uint32_t n = ++relocks;
++      if (n <= 8u || (n & 255u) == 0u)
++        Logger::warn(str::format("D3D9: evicted BC texture locked again (", n, ") ", desc.Width, "x", desc.Height, " mip ", MipLevel, " flags ", Flags));
++      wasWrittenByGPU = false;
++    }
++""")
++print("odin-lite: BC -> ASTC patch applied")
++
++# --- odin-lite: who makes the main thread wait (d3d9.odinStats = True), one report every 5 s.
++once(D+"d3d9_options.h", "    bool bcToAstc;", "    bool bcToAstc;\n\n    /// Log what the main thread waits for\n    bool odinStats;")
++once(D+"d3d9_options.cpp", '    this->bcToAstc ', '    this->odinStats                     = config.getOption<bool>        ("d3d9.odinStats",                     false);\n    this->bcToAstc ')
++once(C, "  static bool IsBcAstc(D3D9CommonTexture* tex) {", """  struct OdinWaits {
++    struct Item { uint32_t count = 0; uint64_t cs = 0, gpu = 0; uint32_t gpuCount = 0; };
++    std::map<std::string, Item> items;
++    dxvk::high_resolution_clock::time_point start = dxvk::high_resolution_clock::now();
++    std::string who = "?";
++    static uint64_t us(dxvk::high_resolution_clock::time_point a, dxvk::high_resolution_clock::time_point b) {
++      return std::chrono::duration_cast<std::chrono::microseconds>(b - a).count();
++    }
++    void add(uint64_t cs, uint64_t gpu) {
++      auto& i = items[who]; i.count++; i.cs += cs; i.gpu += gpu; i.gpuCount += gpu > 20;
++      auto now = dxvk::high_resolution_clock::now();
++      if (us(start, now) < 5000000) return;
++      start = now;
++      std::vector<std::pair<std::string, Item>> v(items.begin(), items.end());
++      std::sort(v.begin(), v.end(), [] (const auto& a, const auto& b) { return a.second.cs + a.second.gpu > b.second.cs + b.second.gpu; });
++      for (size_t k = 0; k < v.size() && k < 8; k++)
++        Logger::warn(str::format("[ODIN-WAIT] ", v[k].first, " | n=", v[k].second.count, " cs=", v[k].second.cs / 1000, "ms gpu=", v[k].second.gpu / 1000, "ms gpuN=", v[k].second.gpuCount));
++      items.clear();
++    }
++  };
++  static OdinWaits g_odinWaits;
++
++  static bool IsBcAstc(D3D9CommonTexture* tex) {""")
++file = args.output / C
++text = file.read_text()
++text = text.replace("#include <atomic>\n", "#include <atomic>\n#include <map>\n#include <string>\n#include <algorithm>\n", 1)
++a = text.index("  bool D3D9DeviceEx::WaitForResource(")
++body = text[a:]
++old1 = "    if (!Resource->isInUse(access))\n      SynchronizeCsThread();\n"
++assert body.count(old1) == 1
++body = body.replace(old1, """    const bool stats = m_d3d9Options.odinStats;
++    auto t0 = stats ? dxvk::high_resolution_clock::now() : dxvk::high_resolution_clock::time_point();
++    if (!Resource->isInUse(access))
++      SynchronizeCsThread();
++    auto t1 = stats ? dxvk::high_resolution_clock::now() : t0;
++""", 1)
++old2 = "        Resource->waitIdle(access);\n      }\n    }\n"
++i = body.index(old2)
++body = body[:i] + old2 + "\n    if (stats)\n      g_odinWaits.add(OdinWaits::us(t0, t1), OdinWaits::us(t1, dxvk::high_resolution_clock::now()));\n" + body[i+len(old2):]
++old3 = "        FlushImplicit(FALSE);\n        return false;\n"
++i = body.index(old3)
++body = body[:i] + "        if (stats)\n          g_odinWaits.add(OdinWaits::us(t0, t1), 0);\n" + body[i:]
++file.write_text(text[:a] + body)
++once(C, "    auto& desc = *(pResource->Desc());\n\n    bool alloced = pResource->CreateBufferSubresource(Subresource);\n", """    auto& desc = *(pResource->Desc());
++    if (m_d3d9Options.odinStats)
++      g_odinWaits.who = str::format("image ", desc.Width, "x", desc.Height, " mip", MipLevel, " fmt=", desc.Format, " pool=", uint32_t(desc.Pool), " usage=", desc.Usage, " type=", uint32_t(pResource->GetType()), " flags=", Flags);
++
++    bool alloced = pResource->CreateBufferSubresource(Subresource);
++""")
++once(C, "    auto& desc = *pResource->Desc();\n\n    // Ignore DISCARD if NOOVERWRITE is set\n", """    auto& desc = *pResource->Desc();
++    if (m_d3d9Options.odinStats)
++      g_odinWaits.who = str::format("buffer type=", uint32_t(desc.Type), " pool=", uint32_t(desc.Pool), " usage=", desc.Usage, " size<=", 1u << (32 - __builtin_clz(desc.Size | 1)), " part=", SizeToLock != 0 && SizeToLock < desc.Size, " flags=", Flags);
++
++    // Ignore DISCARD if NOOVERWRITE is set
++""")
++print("odin-lite: stats patch applied")
++
++# --- odin-lite: the game reads a 16x16 image back every frame (screen brightness) and stalled until the GPU was
++# idle. Hand out the previous contents instead (d3d9.lazyTinyReadback).
++once(D+"d3d9_options.h", "    bool bcToAstc;", "    bool bcToAstc;\n\n    /// Do not wait for the GPU when a tiny system memory surface is locked read-only\n    bool lazyTinyReadback;")
++once(D+"d3d9_options.cpp", '    this->bcToAstc ', '    this->lazyTinyReadback              = config.getOption<bool>        ("d3d9.lazyTinyReadback",              false);\n    this->bcToAstc ')
++once(C, "      const bool skipWait = (scratch || managed || (systemmem && !wasWrittenByGPU))\n        && (usesStagingBuffer || readOnly);\n", """      const bool lazyRead = m_d3d9Options.lazyTinyReadback && systemmem && readOnly
++        && pResource->GetType() == D3DRTYPE_SURFACE && desc.Width <= 16 && desc.Height <= 16;
++      const bool skipWait = ((scratch || managed || (systemmem && !wasWrittenByGPU))
++        && (usesStagingBuffer || readOnly)) || lazyRead;
++""")
++# Draws and main thread time per render target (d3d9.odinStats).
++once(C, "  static OdinWaits g_odinWaits;\n", """  static OdinWaits g_odinWaits;
++
++  struct OdinPasses {
++    struct Item { uint32_t draws = 0; uint64_t ns = 0; };
++    std::map<uint64_t, Item> items;
++    dxvk::high_resolution_clock::time_point start = dxvk::high_resolution_clock::now(), last = start;
++    uint32_t frames = 0; uint64_t key = 0; uint32_t order = 0, seen = 0;
++    void mark(uint64_t k, bool draw) {
++      auto now = dxvk::high_resolution_clock::now();
++      auto& i = items[k]; i.draws += draw;
++      i.ns += std::chrono::duration_cast<std::chrono::nanoseconds>(now - last).count();
++      last = now;
++    }
++    void present() {
++      mark(~0ull, false);
++      frames++;
++      if (OdinWaits::us(start, last) < 5000000) return;
++      start = last;
++      std::vector<std::pair<uint64_t, Item>> v(items.begin(), items.end());
++      std::sort(v.begin(), v.end(), [] (const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
++      for (size_t k = 0; k < v.size() && k < 14; k++) {
++        const uint64_t q = v[k].first;
++        std::string name = q == ~0ull ? std::string("after last draw") : str::format("rt ", (q >> 48) & 0xffff, "x", (q >> 32) & 0xffff, " fmt=", D3D9Format((q >> 8) & 0xffffff), " ds=", (q >> 4) & 15, " cw=", q & 15);
++        Logger::warn(str::format("[ODIN-PASS] ", name, " | draws/f=", v[k].second.draws / std::max(1u, frames), " ms/f=", double(v[k].second.ns / std::max(1u, frames)) / 1e6));
++      }
++      items.clear(); frames = 0;
++    }
++  };
++  static OdinPasses g_odinPasses;
++""")
++once(C, "  void D3D9DeviceEx::PrepareDraw(D3DPRIMITIVETYPE PrimitiveType) {\n", """  void D3D9DeviceEx::PrepareDraw(D3DPRIMITIVETYPE PrimitiveType) {
++    if (unlikely(m_d3d9Options.odinStats)) {
++      uint64_t k = 0;
++      if (auto* rt = m_state.renderTargets[0].ptr()) {
++        auto* d = rt->GetCommonTexture()->Desc();
++        k = (uint64_t(d->Width & 0xffff) << 48) | (uint64_t(d->Height & 0xffff) << 32) | (uint64_t(uint32_t(d->Format) & 0xffffff) << 8);
++      }
++      k |= (m_state.depthStencil != nullptr ? 1ull : 0ull) << 4;
++      k |= m_state.renderStates[D3DRS_COLORWRITEENABLE] & 15;
++      g_odinPasses.mark(k, true);
++    }
++""")
++print("odin-lite: fast patch applied")
++once(C, "    return m_implicitSwapchain->Present(\n      pSourceRect,\n      pDestRect,\n      hDestWindowOverride,\n      pDirtyRegion,\n      dwFlags);\n", """    if (unlikely(m_d3d9Options.odinStats))
++      g_odinPasses.present();
++    return m_implicitSwapchain->Present(
++      pSourceRect,
++      pDestRect,
++      hDestWindowOverride,
++      pDirtyRegion,
++      dwFlags);
++""")
++
++# --- odin-lite: keep the game's main thread and the CS thread on the fastest cores (d3d9.pinThreads).
++once(D+"d3d9_options.h", "    bool bcToAstc;", "    bool bcToAstc;\n\n    /// Keep the presenting thread and the CS thread on the fastest cores\n    bool pinThreads;")
++once(D+"d3d9_options.cpp", '    this->bcToAstc ', '    this->pinThreads                    = config.getOption<bool>        ("d3d9.pinThreads",                    false);\n    this->bcToAstc ')
++once("src/dxvk/dxvk_cs.cpp", "namespace dxvk {\n", """#include <sched.h>
++#include <cstdio>
++#include <unistd.h>
++#include <atomic>
++
++namespace dxvk {
++
++  std::atomic<bool> g_odinPinThreads = { false };
++
++  void odinPinToFastCores() {
++    static const cpu_set_t fast = [] {
++      cpu_set_t set; CPU_ZERO(&set);
++      long freq[CPU_SETSIZE] = { }, top = 0;
++      const long count = std::min<long>(sysconf(_SC_NPROCESSORS_CONF), CPU_SETSIZE);
++      for (long i = 0; i < count; i++) {
++        char path[96]; std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", i);
++        if (FILE* f = std::fopen(path, "r")) { if (std::fscanf(f, "%ld", &freq[i]) != 1) freq[i] = 0; std::fclose(f); }
++        top = std::max(top, freq[i]);
++      }
++      for (long i = 0; i < count; i++) if (top && freq[i] == top) CPU_SET(i, &set);
++      return set;
++    }();
++    // One fast core alone would make the two threads fight for it.
++    if (CPU_COUNT(&fast) >= 2)
++      sched_setaffinity(0, sizeof(fast), &fast);
++  }
++""")
++once("src/dxvk/dxvk_cs.cpp", "      while (!m_stopped.load()) {\n", """      bool pinned = false;
++      while (!m_stopped.load()) {
++        if (!pinned && g_odinPinThreads.load()) { odinPinToFastCores(); pinned = true; }
++""")
++once(C, "    if (unlikely(m_d3d9Options.odinStats))\n      g_odinPasses.present();\n", """    if (unlikely(m_d3d9Options.odinStats))
++      g_odinPasses.present();
++    static thread_local bool pinned = false;
++    if (!pinned && m_d3d9Options.pinThreads) { odinPinToFastCores(); g_odinPinThreads = true; pinned = true; }
++""")
++once(C, "  static bool IsBcAstc(D3D9CommonTexture* tex) {", "  extern std::atomic<bool> g_odinPinThreads;\n  void odinPinToFastCores();\n\n  static bool IsBcAstc(D3D9CommonTexture* tex) {")
++print("odin-lite: pin patch applied")
++
++# --- odin-lite: working setjmp/longjmp for the recompiled game (see odin_longjmp.h).
++(args.output / "src/d3d9/odin_longjmp.h").write_text((pathlib.Path(__file__).parent / "odin_longjmp.h").read_text())
++once("src/d3d9/d3d9_main.cpp", '#include "d3d9_shader_validator.h"\n', '#include "d3d9_shader_validator.h"\n#include "odin_longjmp.h"\n')
++once("src/d3d9/d3d9_main.cpp", "    *ppDirect3D9Ex = ref(new D3D9InterfaceEx( Extended ));\n", """    auto* odinInterface = new D3D9InterfaceEx( Extended );
++    odinjmp::install(odinInterface->GetInstance()->config().getOption<bool>("d3d9.odinJmpTest", false));
++    *ppDirect3D9Ex = ref(odinInterface);
++""")
++print("odin-lite: longjmp patch applied")
++
++# --- odin-lite: run a given number of frames and wait (d3d9.odinStep), for driving the game from a script.
++shutil.copy2(pathlib.Path(__file__).parent / "odin_step.h", args.output / "src/d3d9/odin_step.h")
++once(D+"d3d9_options.h", "    bool bcToAstc;", "    bool bcToAstc;\n\n    /// Step file for scripted play, empty = off\n    std::string odinStep;")
++once(D+"d3d9_options.cpp", '    this->bcToAstc ', '    this->odinStep                      = config.getOption<std::string> ("d3d9.odinStep",                     "");\n    this->bcToAstc ')
++once(C, '#include "bc_astc.h"\n', '#include "bc_astc.h"\n#include "odin_step.h"\n')
++once(C, """    return m_implicitSwapchain->Present(
++      pSourceRect,
++      pDestRect,
++      hDestWindowOverride,
++      pDirtyRegion,
++      dwFlags);
++""", """    const HRESULT odinHr = m_implicitSwapchain->Present(
++      pSourceRect,
++      pDestRect,
++      hDestWindowOverride,
++      pDirtyRegion,
++      dwFlags);
++    if (unlikely(!m_d3d9Options.odinStep.empty()))
++      odinstep::frame(m_d3d9Options.odinStep);
++    return odinHr;
++""")
++print("odin-lite: step patch applied")
++
++# --- odin-lite: near zero normals stay bounded (d3d9.rsqMaxExp), exact mads, smaller shadow map (d3d9.shadowSize).
++X = "src/dxso/"
++once(D+"d3d9_options.h", "    bool bcToAstc;", "    bool bcToAstc;\n\n    /// 1/sqrt(x) is at most 10^n (with floatEmulation), so a zero length vector never blows up\n    int32_t rsqMaxExp;\n\n    /// Host size of the 2048x2048 shadow map, 0 = as the game asks\n    int32_t shadowSize;")
++once(D+"d3d9_options.cpp", '    this->bcToAstc ', '    this->rsqMaxExp                     = config.getOption<int32_t>     ("d3d9.rsqMaxExp",                     38);\n    this->shadowSize                    = config.getOption<int32_t>     ("d3d9.shadowSize",                    0);\n    this->bcToAstc ')
++once(X+"dxso_options.h", "    bool longMad;\n", "    bool longMad;\n\n    /// Upper bound of rsq and nrm factors\n    float rsqMax;\n")
++once(X+"dxso_options.cpp", "    longMad = options.longMad;\n", "    longMad = options.longMad;\n\n    rsqMax = options.rsqMaxExp >= 38 ? std::numeric_limits<float>::max() : std::pow(10.0f, float(options.rsqMaxExp));\n")
++f = args.output / X / "dxso_options.cpp"; f.write_text("#include <cmath>\n#include <limits>\n" + f.read_text())
++S = X+"dxso_compiler.cpp"
++once(S, """        result.id = m_module.opInverseSqrt(typeId,
++          result.id);
++
++        if (m_moduleInfo.options.d3d9FloatEmulation) {
++          result.id = m_module.opNMin(typeId, result.id,
++            m_module.constfReplicant(FLT_MAX, result.type.ccount));
++""", """        result.id = m_module.opInverseSqrt(typeId,
++          result.id);
++
++        if (m_moduleInfo.options.d3d9FloatEmulation) {
++          result.id = m_module.opNMin(typeId, result.id,
++            m_module.constfReplicant(m_moduleInfo.options.rsqMax, result.type.ccount));
++""")
++once(S, """          dot.id = m_module.opNMin        (scalarTypeId, dot.id,
++            m_module.constf32(FLT_MAX));
++""", """          dot.id = m_module.opNMin        (scalarTypeId, dot.id,
++            m_module.constf32(m_moduleInfo.options.rsqMax));
++""")
++once(S, """          emitRegisterLoad(src[0], mask).id);
++
++        if (m_moduleInfo.options.d3d9FloatEmulation) {
++          result.id = m_module.opNMin(typeId, result.id,
++            m_module.constfReplicant(FLT_MAX, result.type.ccount));
++        }
++        break;
++      case DxsoOpcode::Rsq: 
++""", """          emitRegisterLoad(src[0], mask).id);
++
++        if (m_moduleInfo.options.d3d9FloatEmulation) {
++          result.id = m_module.opNClamp(typeId, result.id,
++            m_module.constfReplicant(-FLT_MAX, result.type.ccount),
++            m_module.constfReplicant( FLT_MAX, result.type.ccount));
++        }
++        break;
++      case DxsoOpcode::Rsq: 
++""")
++once(S, """          result.id = m_module.opFMul(typeId,
++            emitRegisterLoad(src[0], mask).id,
++            emitRegisterLoad(src[1], mask).id);
++
++          result.id = m_module.opFAdd(typeId,
++            result.id,
++            emitRegisterLoad(src[2], mask).id);
++""", """          result.id = m_module.opFMul(typeId,
++            emitRegisterLoad(src[0], mask).id,
++            emitRegisterLoad(src[1], mask).id);
++          m_module.decorate(result.id, spv::DecorationNoContraction);
++
++          result.id = m_module.opFAdd(typeId,
++            result.id,
++            emitRegisterLoad(src[2], mask).id);
++          m_module.decorate(result.id, spv::DecorationNoContraction);
++""")
++# shadow map
++once(D+"d3d9_common_texture.h", "    bool                IsAttachmentOnly;\n  };\n", "    bool                IsAttachmentOnly;\n    UINT                OdinFrom = 0; // size the game asked for, when the host image is smaller\n  };\n")
++SHR = """    if (m_d3d9Options.shadowSize > 0 && Width == 2048 && Height == 2048
++     && (desc.Usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL))) {
++      desc.OdinFrom = Width;
++      desc.Width = desc.Height = uint32_t(m_d3d9Options.shadowSize);
++      Logger::warn(str::format("[ODIN-SHADOW] 2048 -> ", desc.Width, " ", desc.Format, " usage ", desc.Usage));
++    }
++
++"""
++file = args.output / C; text = file.read_text()
++for name in ("CreateTexture(", "CreateRenderTargetEx(", "CreateDepthStencilSurfaceEx("):
++    a = text.index("HRESULT STDMETHODCALLTYPE D3D9DeviceEx::" + name)
++    b = text.index("    if (FAILED(D3D9CommonTexture::NormalizeTextureProperties(this, &desc)))", a)
++    if b - a > 2500: raise SystemExit("Patch mismatch: " + name)
++    text = text[:b] + SHR + text[b:]
++file.write_text(text)
++once(C, "      auto rtSize = rt->GetSurfaceExtent();\n", "      auto rtSize = rt->GetSurfaceExtent();\n      if (unlikely(texInfo->Desc()->OdinFrom)) {\n        rtSize = VkExtent2D { texInfo->Desc()->OdinFrom, texInfo->Desc()->OdinFrom };\n        m_flags.set(D3D9DeviceFlag::DirtyViewportScissor);\n      }\n")
++once(C, "    m_state.renderTargets[RenderTargetIndex] = rt;\n\n    UpdateBoundRTs(RenderTargetIndex);\n", "    m_state.renderTargets[RenderTargetIndex] = rt;\n    if (RenderTargetIndex == 0)\n      m_flags.set(D3D9DeviceFlag::DirtyViewportScissor);\n\n    UpdateBoundRTs(RenderTargetIndex);\n")
++once(C, "  static OdinWaits g_odinWaits;\n", """  static OdinWaits g_odinWaits;
++
++  static float OdinScale(const Com<D3D9Surface, false>& rt) {
++    if (rt == nullptr) return 1.0f;
++    auto* d = rt->GetCommonTexture()->Desc();
++    return d->OdinFrom ? float(d->Width) / float(d->OdinFrom) : 1.0f;
++  }
++""")
++once(C, """        VkExtent2D { vp.Width,      vp.Height     }};
++    }
++""", """        VkExtent2D { vp.Width,      vp.Height     }};
++    }
++
++    if (const float s = OdinScale(m_state.renderTargets[0]); unlikely(s != 1.0f)) {
++      viewport.x = float(vp.X) * s + cf;
++      viewport.y = float(vp.Height + vp.Y) * s + cf;
++      viewport.width *= s;
++      viewport.height *= s;
++      const int32_t x1 = int32_t(std::ceil((scissor.offset.x + scissor.extent.width) * s));
++      const int32_t y1 = int32_t(std::ceil((scissor.offset.y + scissor.extent.height) * s));
++      scissor.offset.x = int32_t(scissor.offset.x * s);
++      scissor.offset.y = int32_t(scissor.offset.y * s);
++      scissor.extent = VkExtent2D { uint32_t(x1 - scissor.offset.x), uint32_t(y1 - scissor.offset.y) };
++    }
++""")
++once(C, "      VkExtent3D         extent) {\n      // Clear depth if we need to.\n", """      VkExtent3D         extent) {
++      if (const float s = OdinScale(m_state.renderTargets[0]); unlikely(s != 1.0f)) {
++        const int32_t x1 = int32_t(std::ceil((offset.x + extent.width) * s));
++        const int32_t y1 = int32_t(std::ceil((offset.y + extent.height) * s));
++        offset.x = int32_t(offset.x * s);
++        offset.y = int32_t(offset.y * s);
++        extent.width = uint32_t(x1 - offset.x);
++        extent.height = uint32_t(y1 - offset.y);
++      }
++      // Clear depth if we need to.
++""")
++print("odin-lite: light patch applied")
++
++# --- odin-lite: 24-bit cube maps the runtime reads as 32-bit (d3d9.fixCube24).
++shutil.copy2(pathlib.Path(__file__).parent / "odin_cube.h", args.output / "src/d3d9/odin_cube.h")
++once(D+"d3d9_options.h", "    bool bcToAstc;", "    bool bcToAstc;\n\n    /// Repair 24-bit cube maps that the caller copies as 32-bit\n    bool fixCube24;")
++once(D+"d3d9_options.cpp", '    this->bcToAstc ', '    this->fixCube24                     = config.getOption<bool>        ("d3d9.fixCube24",                    true);\n    this->bcToAstc ')
++once(C, '#include "odin_step.h"\n', '#include "odin_step.h"\n#include "odin_cube.h"\n')
++once(C, "      *ppCubeTexture = texture.ref();\n", """      *ppCubeTexture = texture.ref();
++      if (m_d3d9Options.fixCube24 && Levels == 1 && Usage == 0 && Pool == D3DPOOL_MANAGED && Format == D3DFMT_A8R8G8B8)
++        odincube::begin(static_cast<IDirect3DCubeTexture9*>(*ppCubeTexture), EdgeLength);
++""")
++T = D+"d3d9_texture.cpp"
++once(T, '#include "d3d9_util.h"\n', '#include "d3d9_util.h"\n#include "odin_cube.h"\n')
++once(T, "    return GetSubresource(m_texture.CalcSubresource(UINT(Face), Level))->LockRect(pLockedRect, pRect, Flags);\n", """    if (unlikely(odincube::g.tex == static_cast<IDirect3DCubeTexture9*>(this)) && pLockedRect) {
++      pLockedRect->pBits = odincube::g.scratch.data();
++      pLockedRect->Pitch = odincube::g.edge * 4;
++      return D3D_OK;
++    }
++
++    return GetSubresource(m_texture.CalcSubresource(UINT(Face), Level))->LockRect(pLockedRect, pRect, Flags);
++""")
++once(T, "    return GetSubresource(m_texture.CalcSubresource(UINT(Face), Level))->UnlockRect();\n", """    if (unlikely(odincube::g.tex == static_cast<IDirect3DCubeTexture9*>(this))) {
++      auto& g = odincube::g;
++      if (!g.filled) {
++        auto pixels = odincube::convert();
++        const bool good = !pixels.empty();
++        const uint8_t* src = good ? pixels.data() : g.scratch.data();
++        const size_t row = size_t(g.edge) * 4;
++        for (uint32_t f = 0; f < (good ? 6u : 1u); f++) {
++          auto* surface = GetSubresource(m_texture.CalcSubresource(good ? f : UINT(Face), 0));
++          D3DLOCKED_RECT r;
++          if (FAILED(surface->LockRect(&r, nullptr, 0))) continue;
++          for (uint32_t y = 0; y < g.edge; y++)
++            std::memcpy(static_cast<uint8_t*>(r.pBits) + size_t(y) * r.Pitch, src + (f * g.edge + y) * row, row);
++          surface->UnlockRect();
++        }
++        static uint32_t fixed = 0, missed = 0;
++        (good ? fixed : missed)++;
++        Logger::warn(str::format("[ODIN-CUBE] ", g.edge, " candidates ", g.found.size(), " fixed ", fixed, " missed ", missed));
++        if (good) g.filled = true; else g.clear();
++      }
++      if (Face == D3DCUBEMAP_FACE_NEGATIVE_Y) g.clear();
++      return D3D_OK;
++    }
++
++    return GetSubresource(m_texture.CalcSubresource(UINT(Face), Level))->UnlockRect();
++""")
++print("odin-lite: cube patch applied")
++
++# --- odin-lite: runtime probe (d3d9.odinProbe).
++shutil.copy2(pathlib.Path(__file__).parent / "odin_prof.h", args.output / "src/d3d9/odin_prof.h")
++shutil.copy2(pathlib.Path(__file__).parent / "odin_probe.h", args.output / "src/d3d9/odin_probe.h")
++once(D+"d3d9_options.h", "    bool bcToAstc;", "    bool bcToAstc;\n\n    /// Probe file, empty = off\n    std::string odinProbe;")
++once(D+"d3d9_options.cpp", '    this->bcToAstc ', '    this->odinProbe                     = config.getOption<std::string> ("d3d9.odinProbe",                    "");\n    this->bcToAstc ')
++once(C, '#include "odin_step.h"\n', '#include "odin_step.h"\n#include "odin_probe.h"\n')
++once(C, "    if (unlikely(!m_d3d9Options.odinStep.empty()))\n", "    if (unlikely(!m_d3d9Options.odinProbe.empty())) {\n      odinprobe::g.frame(m_d3d9Options.odinProbe);\n      if (odinprobe::g.changed) m_dirtySamplerStates = ~0u;\n    }\n    if (unlikely(!m_d3d9Options.odinStep.empty()))\n")
++once(C, "    key.MipmapLodBias = bit::cast<float>(state[D3DSAMP_MIPMAPLODBIAS]);\n", "    key.MipmapLodBias = bit::cast<float>(state[D3DSAMP_MIPMAPLODBIAS]);\n    if (unlikely(!m_d3d9Options.odinProbe.empty()) && Sampler < 16) key.MipmapLodBias += odinprobe::g.bias[Sampler];\n")
++once(C, "  void D3D9DeviceEx::PrepareDraw(D3DPRIMITIVETYPE PrimitiveType) {\n", """  void D3D9DeviceEx::PrepareDraw(D3DPRIMITIVETYPE PrimitiveType) {
++    if (unlikely(!m_d3d9Options.odinProbe.empty())) {
++      auto& g = odinprobe::g;
++      auto* rt = m_state.renderTargets[0].ptr();
++      auto* d = rt ? rt->GetCommonTexture()->Desc() : nullptr;
++      if (d && d->Width == 1024 && d->Height == 720 && m_state.pixelShader != nullptr) {
++        auto* fc = m_state.psConsts.fConsts;
++        if (g.dumping) {
++          std::string s = str::format("[ODIN-PROBE] ", g.draw, " ", m_state.pixelShader->GetCommonShader()->GetName());
++          for (uint32_t i = 0; i < 16; i++) {
++            if (auto* t = GetCommonTexture(m_state.textures[i])) {
++              auto& ss = m_state.samplerStates[i];
++              s += str::format(" | s", i, " ", t->Desc()->Width, "x", t->Desc()->Height, " m", t->Desc()->MipLevels, " ", t->Desc()->Format,
++                " f", ss[D3DSAMP_MAGFILTER], ss[D3DSAMP_MINFILTER], ss[D3DSAMP_MIPFILTER], " a", ss[D3DSAMP_MAXANISOTROPY], " b", bit::cast<float>(ss[D3DSAMP_MIPMAPLODBIAS]), " x", ss[D3DSAMP_MAXMIPLEVEL], " g", ss[D3DSAMP_SRGBTEXTURE]);
++            }
++          }
++          for (int r : { 86, 87, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 107, 110, 111, 135, 139, 156, 182 })
++            s += str::format(" | c", r, " ", fc[r].x, ",", fc[r].y, ",", fc[r].z, ",", fc[r].w);
++          Logger::warn(s);
++        }
++        g.draw++;
++        for (const auto& o : g.consts) {
++          if (o.first < 0 || o.first >= int(caps::MaxFloatConstantsPS)) continue;
++          for (uint32_t k = 0; k < 4; k++) if (!std::isnan(o.second[k])) fc[o.first][k] = o.second[k];
++          m_consts[DxsoProgramTypes::PixelShader].dirty = true;
++        }
++      }
++    }
++""")
++print("odin-lite: probe patch applied")
++
++# --- odin-lite test aid: switch the pixel shader precision while the game runs ("v <n>" in the probe file).
++V = "src/dxvk/"
++once(V+"dxvk_graphics_state.h", "  class DxvkRsInfo {\n", "  extern std::atomic<uint32_t> g_odinVariant;\n\n  class DxvkRsInfo {\n")
++once(V+"dxvk_graphics_state.h", "      m_conservativeMode(uint32_t(conservativeMode)),\n      m_reserved        (0) { }\n", "      m_conservativeMode(uint32_t(conservativeMode)),\n      m_reserved        (g_odinVariant.load()) { }\n\n    uint32_t odinVariant() const { return m_reserved; }\n")
++f = args.output / V / "dxvk_graphics_state.h"; t = f.read_text(); i = t.index("#include"); f.write_text(t[:i] + "#include <atomic>\n" + t[i:])
++once(V+"dxvk_shader.h", "    uint32_t  undefinedInputs = 0;\n", "    uint32_t  undefinedInputs = 0;\n    uint32_t  odinVariant     = 0;\n")
++once(V+"dxvk_graphics.cpp", "    info.undefinedInputs = (providedInputs & consumedInputs) ^ consumedInputs;\n", "    info.undefinedInputs = (providedInputs & consumedInputs) ^ consumedInputs;\n    info.odinVariant = state.rs.odinVariant();\n")
++W = V+"dxvk_shader.cpp"
++once(W, "    if (fp16Frag && m_stage == VK_SHADER_STAGE_FRAGMENT_BIT) {\n", """    // 2 all, 3 long shaders, 4 short shaders, 5 samples only, 6 all but samples, 7 all but dot and ext, 8 only dot and ext
++    const uint32_t odinV = info.odinVariant;
++    const bool odinLong = spirvCode.size() > 16000;
++    const bool odinOn = odinV ? (odinV >= 2 && !(odinV == 3 && !odinLong) && !(odinV == 4 && odinLong)) : fp16Frag;
++    auto odinOp = [odinV] (uint32_t op) {
++      const bool sample = op >= spv::OpImageSampleImplicitLod && op <= spv::OpImageSampleDrefExplicitLod;
++      const bool wide = op == spv::OpDot || op == spv::OpExtInst;
++      return odinV == 5 ? sample : odinV == 6 ? !sample : odinV == 7 ? !wide : odinV == 8 ? wide : true;
++    };
++    if (odinOn && m_stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
++""")
++once(W, "                if (floatTypes.count(words[i + 1]) && !alreadyRelaxed.count(words[i + 2])) {\n", "                if (odinOp(op) && floatTypes.count(words[i + 1]) && !alreadyRelaxed.count(words[i + 2])) {\n")
++f = args.output / V / "dxvk_graphics.cpp"; t = f.read_text(); i = t.index("namespace dxvk {\n"); f.write_text(t[:i] + "namespace dxvk {\n\n  std::atomic<uint32_t> g_odinVariant = { 0 };\n" + t[i + len("namespace dxvk {\n"):])
++once(C, "      if (odinprobe::g.changed) m_dirtySamplerStates = ~0u;\n", "      if (odinprobe::g.changed) {\n        m_dirtySamplerStates = ~0u;\n        g_odinVariant = odinprobe::g.variant;\n        m_flags.set(D3D9DeviceFlag::DirtyRasterizerState);\n      }\n")
++print("odin-lite: variant patch applied")
++
++# --- odin-lite: half precision pixel shaders except dot products and transcendental functions (d3d9.halfPrecision).
++once(D+"d3d9_options.h", "    bool bcToAstc;", "    bool bcToAstc;\n\n    /// Half precision pixel shaders, without the steps that need the range\n    bool halfPrecision;")
++once(D+"d3d9_options.cpp", '    this->bcToAstc ', '    this->halfPrecision                 = config.getOption<bool>        ("d3d9.halfPrecision",                false);\n    g_odinVariant = this->halfPrecision ? 7u : 0u;\n    this->bcToAstc ')
++f = args.output / D / "d3d9_options.cpp"; t = f.read_text(); i = t.index("#include"); t = t[:i] + "#include <atomic>\n" + t[i:]; f.write_text(t.replace("namespace dxvk {\n", "namespace dxvk {\n\n  extern std::atomic<uint32_t> g_odinVariant;\n", 1))
++once(C, "        g_odinVariant = odinprobe::g.variant;\n", "        g_odinVariant = odinprobe::g.variant ? odinprobe::g.variant : (m_d3d9Options.halfPrecision ? 7u : 0u);\n")
++print("odin-lite: half precision patch applied")
++
++# --- odin-lite: give empty memory chunks back to the driver (1.9.2 keeps every chunk until exit).
++M = "src/dxvk/dxvk_memory.cpp"
++once("src/dxvk/dxvk_memory.h", "            VkDeviceSize  length);\n    \n  private:\n    \n    struct FreeSlice {", """            VkDeviceSize  length);
++
++    /// Nothing allocated from this chunk
++    bool isEmpty() const {
++      return m_freeList.size() == 1 && m_freeList[0].length == m_memory.memSize;
++    }
++    
++  private:
++    
++    struct FreeSlice {""")
++once(M, "    chunk->free(offset, length);\n", """    chunk->free(offset, length);
++
++    if (!chunk->isEmpty())
++      return;
++
++    // Keep one empty chunk per type so that streaming does not allocate all the time.
++    for (auto i = type->chunks.begin(); i != type->chunks.end(); i++) {
++      if (i->ptr() != chunk && (*i)->isEmpty()) {
++        type->chunks.erase(i);
++        break;
++      }
++    }
++""")
++once(M, "    VkDeviceSize chunkSize = 128 << 20;\n", "    VkDeviceSize chunkSize = 32 << 20;\n")
++
++# --- odin-lite: with a probe file, log what happened in every frame that took longer than 60 ms, and memory use.
++once(C, "      odinprobe::g.frame(m_d3d9Options.odinProbe);\n", """      odinprobe::g.frame(m_d3d9Options.odinProbe);
++        {
++          static auto last = dxvk::high_resolution_clock::now(); static DxvkStatCounters old; static uint32_t n = 0;
++          const auto now = dxvk::high_resolution_clock::now(); const DxvkStatCounters cur = m_dxvkDevice->getStatCounters();
++          const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last).count();
++          auto d = [&] (DxvkStatCounter c) { return cur.getCtr(c) - old.getCtr(c); };
++          if (ms > 60 && n) Logger::warn(str::format("[ODIN-HITCH] frame ", n, " ", ms, "ms pipelines ", d(DxvkStatCounter::PipeCountGraphics),
++            " draws ", d(DxvkStatCounter::CmdDrawCalls), " submits ", d(DxvkStatCounter::QueueSubmitCount)));
++          if (n % 300 == 0) { const auto s = m_dxvkDevice->getMemoryStats(0);
++            Logger::warn(str::format("[ODIN-GPUMEM] used ", s.memoryUsed >> 20, "MB allocated ", s.memoryAllocated >> 20, "MB")); }
++          old = cur; last = now; n++;
++        }
++""")
++print("odin-lite: memory patch applied")
++
++# --- odin-lite: load the recompiled hot functions (d3d9.fastGame). 0 off, 1 on, 2 compare with the original.
++once(D+"d3d9_options.h", "    bool bcToAstc;", "    bool bcToAstc;\n\n    /// Recompiled hot game functions: 0 off, 1 on, 2 compare\n    int32_t fastGame;")
++once(D+"d3d9_options.cpp", '    this->bcToAstc ', '    this->fastGame                      = config.getOption<int32_t>     ("d3d9.fastGame",                     0);\n    odinfast::install(this->fastGame);\n    this->bcToAstc ')
++f = args.output / D / "d3d9_options.cpp"; t = f.read_text(); f.write_text(t.replace("namespace dxvk {\n", '''#include <dlfcn.h>
++#include "../util/log/log.h"
++#include "../util/util_string.h"
++
++namespace dxvk::odinfast {
++  static void (*g_mode)(int) = nullptr;
++  void log(const char* s) { Logger::warn(s); }
++  void mode(int m) { if (g_mode) g_mode(m); }
++  void install(int m) {
++    static bool done = false; if (done || !m) return;
++    done = true; void* h = ::dlopen("libodinfast.so", RTLD_NOW);
++    if (!h) { Logger::warn(str::format("[ODIN-FAST] ", ::dlerror())); return; }
++    auto f = reinterpret_cast<int (*)(void (*)(const char*), int)>(::dlsym(h, "odin_fast_install"));
++    if (f && f(log, m)) g_mode = reinterpret_cast<void (*)(int)>(::dlsym(h, "odin_fast_mode"));
++  }
++}
++
++namespace dxvk {
++''', 1))
++h = args.output / "src/d3d9/odin_probe.h"; t = h.read_text()
++t = t.replace("namespace odinprobe {\n", "namespace dxvk::odinfast { void mode(int m); }\n\nnamespace odinprobe {\n", 1)
++a = '        else if (l.compare(0, 5, "stat ") == 0) {'
++assert t.count(a) == 1
++h.write_text(t.replace(a, '        else if (l.compare(0, 5, "fast ") == 0) dxvk::odinfast::mode(std::atoi(l.c_str() + 5));\n' + a, 1))
++print("odin-lite: fast game patch applied")
++
++# --- odin-lite: screen off / app in the background. Android takes the surface away: finish the frame, drop the swap chain
++# while the surface still exists, then hold the game in Present until there is a new surface. Without this Mali loses the device.
++once(D+"d3d9_swapchain.cpp", '''    bool recreate = false;
++    recreate   |= m_presenter == nullptr;
++''', '''    if (unlikely(!dxvkAndroidHasWindow())) {
++      Logger::warn("[ODIN-SURFACE] gone, game held");
++      m_parent->Flush();
++      m_parent->SynchronizeCsThread();
++      m_device->waitForSubmission(&m_presentStatus);
++      m_device->waitForIdle();
++      m_presentStatus.result = VK_SUCCESS;
++      m_imageViews.clear();
++      m_presenter = nullptr;
++      dxvkAndroidAwaitWindow();
++      Logger::warn("[ODIN-SURFACE] back, game goes on");
++    }
++    if (hDestWindowOverride == nullptr)
++      window = dxvkAndroidGetWindowHandle(); // a new handle with every surface
++
++    bool recreate = false;
++    recreate   |= m_presenter == nullptr;
++''')
++f = args.output / D / "d3d9_swapchain.cpp"; t = f.read_text()
++f.write_text(t.replace("namespace dxvk {\n", 'extern "C" bool dxvkAndroidHasWindow();\nextern "C" void dxvkAndroidAwaitWindow();\nextern "C" HWND dxvkAndroidGetWindowHandle();\n\nnamespace dxvk {\n', 1))
++print("odin-lite: surface patch applied")
