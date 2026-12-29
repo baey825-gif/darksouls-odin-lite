@@ -6,7 +6,9 @@
 
 ## 시험한 기기
 
-오딘 라이트 한 대에서만 시험했습니다. Mali-G68 MC4(드라이버 r26p0), 안드로이드 11, 램 4GB입니다. 다른 기기에서 되는지는 모릅니다.
+오딘 라이트 한 대에서만 시험했습니다. Mali-G68 MC4(드라이버 r26p0), 안드로이드 11, 램 4GB입니다.
+
+오딘 라이트보다 빠른 기기라면 돌아갈 가능성이 높지만 확인한 것은 아닙니다. 부품을 Cortex-A78에 맞춰 컴파일하므로 Cortex-A76보다 오래된 CPU에서는 켜지지 않을 수 있습니다. 스냅드래곤(Adreno) 기기는 시험한 적이 없습니다. 다른 기기에서 해 보셨다면 기기 이름과 결과를 Issues에 남겨 주십시오.
 
 시험에 쓴 게임 실행 파일은 Bonfire가 지원 판본으로 적어 둔 것과 SHA-1이 다릅니다. 지원 판본으로는 아직 시험하지 않았습니다.
 
@@ -87,7 +89,7 @@ GPL-3.0입니다([LICENSE](LICENSE)). 원본 Bonfire는 dfdx047과 기여자들�
 
 ## English summary
 
-Patches for the Dark Souls PC (Prepare to Die Edition) runtime of [Bonfire](https://github.com/dfdx047/Bonfire) v0.6.2, aimed at the AYN Odin Lite (Mali-G68 MC4, driver r26p0, Android 11, 4 GB RAM). That is the only device tested. The game executable used for testing has a different SHA-1 from the one Bonfire lists as supported; the listed one has not been tested yet.
+Patches for the Dark Souls PC (Prepare to Die Edition) runtime of [Bonfire](https://github.com/dfdx047/Bonfire) v0.6.2, aimed at the AYN Odin Lite (Mali-G68 MC4, driver r26p0, Android 11, 4 GB RAM). That is the only device tested. Faster devices are likely to work but this is unconfirmed: the libraries are compiled for Cortex-A78, so CPUs older than Cortex-A76 may fail to start, and Adreno GPUs are untested. Please report your device and result in Issues. The game executable used for testing has a different SHA-1 from the one Bonfire lists as supported; the listed one has not been tested yet.
 
 This repository has patches and tools only: no game files, no extracted text or fonts, no built app. You need your own copy of the PC game and have to build the app yourself.
 
