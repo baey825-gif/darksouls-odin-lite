@@ -1,56 +1,59 @@
-# 빌드 순서
+# Building
 
-우분투(WSL 포함)를 기준으로 적었습니다.
+[한국어](BUILD.ko.md)
 
-## 필요한 것
+Written for Ubuntu 26.04, including WSL on Windows. Older Ubuntu releases may not have `clang-21` in their package list.
 
-- PC판 게임 폴더. `DARKSOULS.exe`와 `dvdbnd0~3.bdt`, `.bhd5`가 있는 곳
-- 공식 `Bonfire-v0.6.2.apk` ([배포 쪽](https://github.com/dfdx047/Bonfire/releases/tag/v0.6.2))
-- JDK 17, 안드로이드 SDK(platform 36), NDK r28c(28.2.13676358)
-- LLVM 21 (`clang-21`, `llvm-21-dev`). 다른 판을 쓰려면 `config.env`의 `LLVM_VER`를 바꿉니다. 21에서만 시험했습니다.
-- `git cmake ninja-build glslang-tools spirv-tools python3`, 파이썬 부품 `capstone`(5.x)과 `numpy`
+## What you need
+
+- The PC game folder: the one with `DARKSOULS.exe`, `dvdbnd0.bdt` to `dvdbnd3.bdt` and the `.bhd5` files
+- The official [`Bonfire-v0.6.2.apk`](https://github.com/dfdx047/Bonfire/releases/tag/v0.6.2). Exactly this version
+- JDK 17, the Android SDK (platform 36) and NDK r28c (28.2.13676358)
+- LLVM 21. Other versions have not been tested; change `LLVM_VER` in `config.env` to try one
 
 ```bash
-sudo apt install git cmake ninja-build glslang-tools spirv-tools python3-pip openjdk-17-jdk clang-21 llvm-21-dev
-pip install capstone numpy
-cp config.env.example config.env    # 경로를 자기 것으로 고친다
+sudo apt install git cmake ninja-build glslang-tools spirv-tools python3-capstone python3-numpy openjdk-17-jdk clang-21 llvm-21-dev
 ```
 
-## 순서
+For the Android parts, download the "command line tools" from the [Android Studio page](https://developer.android.com/studio#command-line-tools-only), then:
 
-| 명령 | 하는 일 |
+```bash
+sdkmanager --sdk_root="$HOME/Android/Sdk" "platform-tools" "platforms;android-36" "build-tools;35.0.0" "ndk;28.2.13676358"
+```
+
+## Steps
+
+```bash
+cp config.env.example config.env    # edit the paths
+./build.sh all
+```
+
+`all` runs these in order. You can also call them one by one.
+
+| Command | What it does |
 |---|---|
-| `./build.sh source` | Bonfire v0.6.2를 받아 `patches/`를 넣고 `overlay/`를 덮음. SDL 3.4.14의 자바 파일도 받음 |
-| `./build.sh engine` | 공식 앱에서 엔진 `.so`를 꺼내 `jniLibs`에 넣음 |
-| `./build.sh dxvk` | DXVK native 1.9.2b를 받아 고쳐 컴파일 |
-| `./build.sh fast` | 자기 실행 파일로 `hot.inc`와 `hot2.inc`를 만들고, 소리 부품과 함께 `libodinfast.so`로 컴파일. 3분쯤 걸림 |
-| `./build.sh korean` | (고르기) 자기 게임 자료에서 한국어 묶음을 꺼내 앱에 넣음 |
-| `./build.sh app` | 앱을 만듦. 결과는 `app/build/outputs/apk/release/app-release.apk` |
+| `./build.sh source` | Downloads Bonfire v0.6.2 and applies `patches/` and `overlay/`. Also gets the SDL 3.4.14 Java files |
+| `./build.sh engine` | Takes the engine libraries out of the official APK |
+| `./build.sh dxvk` | Downloads DXVK native 1.9.2b, patches and compiles it |
+| `./build.sh fast` | Translates the functions from your executable and compiles them together with the sound player. About 3 minutes |
+| `./build.sh app` | Builds the app: `app/build/outputs/apk/release/app-release.apk` |
 
-`./build.sh all`은 `korean`만 빼고 차례로 합니다. `engine`은 공식 앱의 `libdxvk_android.so`도 꺼내 놓으므로, 따로 부를 때는 반드시 `dxvk`보다 먼저 부르십시오. 서명 열쇠를 따로 두지 않으면 자기 PC의 디버그 열쇠로 서명됩니다. 열쇠가 바뀌면 덮어 설치가 되지 않고, 앱을 지우면 게임 파일과 세이브도 함께 지워지므로 열쇠를 보관하십시오.
+`engine` also copies the stock graphics library, so when calling the steps by hand always run it before `dxvk`.
 
-## hot.inc 만들기
+There is one optional step, `./build.sh korean`. It takes the official Korean text and fonts out of your game files and puts them in the app. Run it before `app`.
 
-`hot.inc`는 게임 함수를 C로 옮긴 파일이라 저장소에 없습니다. 자기 실행 파일로 만듭니다.
+The `fast` step should report that all 589 of 589 functions were translated (the message is in Korean). A lower number means that your executable is a different version, or that its code section is packed or encrypted. You can skip `fast` in that case: the app then uses the original functions and has no sound.
 
-```bash
-python3 tools/recomp/recomp.py /경로/DARKSOULS.exe hot.inc
-```
-
-약 11MB짜리 파일이 나옵니다. 정상이면 「함수 589개 가운데 589개를 옮김」이라고 나옵니다. 숫자가 다르면 실행 파일의 판이 다르거나, 코드 구역이 압축 또는 암호화되어 있는 것입니다. 그럴 때는 `fast` 단계를 건너뛰어도 됩니다. 앱은 `libodinfast.so`가 없으면 원래 함수로 돌고, 소리는 나지 않습니다.
-
-그다음 `frames.py`가 `hot2.inc`와 `sel.inc`를 만들고, `privopt`가 `tools/recomp/private.txt`에 적힌 함수의 스택 틀을 레지스터로 바꿉니다. 이 목록에는 원래 함수와 대조해 통과한 것만 있습니다. **대조를 한 번도 거치지 않은 함수를 넣지 마십시오.** 다른 함수의 중간을 가리키는 주소 하나를 대조 없이 넣었다가 게임이 켜자마자 꺼진 적이 있습니다.
-
-옮기지 않는 함수를 늘리려면 `fast/hold.inc`에 주소를 적습니다. 결과를 CPU 깃발로 돌려주는 함수는 바꾸면 안 됩니다. `0xacfb38`이 그 예입니다.
-
-## 한국어 묶음
-
-PC판 자료 안에 공식 한국어 글과 글꼴이 들어 있습니다. `build_pc.py`가 이것을 꺼내 영어 자리에 놓을 낱개 파일 7개로 만듭니다. 앱에 넣는 대신 기기의 `Android/data/com.odinlite.darksouls/files/mods/ds1_pc/ptbr/`에 복사해도 됩니다. 앱 언어가 한국어면 처음부터 켜져 있고, 아니면 앱 설정에서 글 묶음을 켭니다.
-
-## 설치
+## Installing
 
 ```bash
 adb install -r app-release.apk
 ```
 
-앱을 한 번 켠 다음 게임 가져오기로 PC판 게임 폴더를 고릅니다.
+Start the app once and import your PC game folder.
+
+The app is signed with the debug key of your PC. **Keep that key** (`~/.android/debug.keystore`). An APK signed with another key cannot be installed over the old one, and uninstalling the app deletes the game files and your saves.
+
+## If you change the list of functions
+
+`tools/recomp/private.txt` lists the functions whose stack frame is moved into registers. Only add functions that have been compared with the original. One address that had never been compared made the game close on startup.

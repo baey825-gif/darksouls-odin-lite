@@ -29,3 +29,4 @@ local.properties
 *.png
 *.jpg
 __pycache__/
+!docs/img/*.jpg
